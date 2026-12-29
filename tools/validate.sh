@@ -99,6 +99,29 @@ run_static_checks() {
             tests/test_key_guard.c -o "${test_dir}/test_key_guard"
         "${test_dir}/test_key_guard"
     fi
+    # Lin Passport (feature/personal-passport) pure-logic tests: navigation,
+    # recorder session state machine, NVS record sealing, heatmap parsing and
+    # layout, PCM ring buffer, setup-form validation and the vendored QR
+    # encoder. They run whenever main/pp_nav.c exists.
+    if [[ -f main/pp_nav.c ]]; then
+        pp_cc() { "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain "$@"; }
+        pp_cc tests/test_pp_nav.c main/pp_nav.c -o "${test_dir}/test_pp_nav"
+        "${test_dir}/test_pp_nav"
+        pp_cc tests/test_pp_session.c main/pp_session.c -o "${test_dir}/test_pp_session"
+        "${test_dir}/test_pp_session"
+        pp_cc tests/test_pp_blob.c main/pp_blob.c -o "${test_dir}/test_pp_blob"
+        "${test_dir}/test_pp_blob"
+        pp_cc tests/test_pp_heatmap.c main/pp_heatmap.c -o "${test_dir}/test_pp_heatmap"
+        "${test_dir}/test_pp_heatmap"
+        pp_cc tests/test_pp_pcm.c main/pp_pcm.c -o "${test_dir}/test_pp_pcm"
+        "${test_dir}/test_pp_pcm"
+        pp_cc tests/test_pp_config.c main/pp_netcfg.c main/pp_profile.c \
+            -o "${test_dir}/test_pp_config"
+        "${test_dir}/test_pp_config"
+        pp_cc -Imain/third_party/qrcodegen tests/test_pp_qr.c \
+            main/third_party/qrcodegen/qrcodegen.c -o "${test_dir}/test_pp_qr"
+        "${test_dir}/test_pp_qr"
+    fi
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Icomponents/bsp/src \
         tests/test_bsp_display_rounding.c components/bsp/src/bsp_display_rounding.c \
         -o "${test_dir}/test_bsp_display_rounding"
