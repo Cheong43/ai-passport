@@ -123,10 +123,6 @@ bool pp_gateway_url_valid(const char *url) {
     return url_shaped(url, "ws://", 5, "/passport", 9, "token=", 6, PP_NET_GATEWAY_MAX);
 }
 
-bool pp_http_url_valid(const char *url) {
-    return url_shaped(url, "http://", 7, "/heatmap.json", 13, "", 0, PP_NET_HEATMAP_MAX);
-}
-
 bool pp_netcfg_valid(const pp_netcfg_t *config) {
     if (!config) return false;
     const size_t ssid = bounded_length(config->ssid, sizeof(config->ssid));
@@ -138,7 +134,14 @@ bool pp_netcfg_valid(const pp_netcfg_t *config) {
         unsigned char c = (unsigned char)config->password[i];
         if (c < 0x20 || c > 0x7e) return false;
     }
-    return pp_gateway_url_valid(config->gateway) && pp_http_url_valid(config->heatmap);
+    if (!pp_gateway_url_valid(config->gateway)) return false;
+    if (strlen(config->habit) > PP_NET_HABIT_NAME_MAX) return false;
+    if (config->target_per_week > PP_NET_TARGET_MAX) return false;
+    for (size_t i = 0; config->habit[i]; ++i) {
+        unsigned char c = (unsigned char)config->habit[i];
+        if (c < 0x20 || c == 0x7f) return false;
+    }
+    return true;
 }
 
 bool pp_netcfg_parse_form(const char *body, size_t body_len, pp_netcfg_t *out) {
@@ -172,10 +175,23 @@ bool pp_netcfg_parse_form(const char *body, size_t body_len, pp_netcfg_t *out) {
             value = decoded.gateway;
             value_size = sizeof(decoded.gateway);
             bit = 1u << 2;
-        } else if (strcmp(key, "heatmap") == 0) {
-            value = decoded.heatmap;
-            value_size = sizeof(decoded.heatmap);
+        } else if (strcmp(key, "habit") == 0) {
+            value = decoded.habit;
+            value_size = sizeof(decoded.habit);
             bit = 1u << 3;
+        } else if (strcmp(key, "target") == 0) {
+            if (seen & (1u << 4)) return false;
+            char number[4];
+            if (!pp_url_decode(body + equals + 1, end - equals - 1, number, sizeof(number))) {
+                return false;
+            }
+            if (number[0] != '\0') {
+                if (strlen(number) != 1 || number[0] < '1' || number[0] > '7') return false;
+                decoded.target_per_week = (uint8_t)(number[0] - '0');
+            }
+            seen |= 1u << 4;
+            cursor = end + 1;
+            continue;
         } else {
             return false;
         }
@@ -186,7 +202,8 @@ bool pp_netcfg_parse_form(const char *body, size_t body_len, pp_netcfg_t *out) {
         seen |= bit;
         cursor = end + 1;
     }
-    if (seen != 0x0fu || !pp_netcfg_valid(&decoded)) return false;
+    if ((seen & 0x07u) != 0x07u) return false;
+    if (!pp_netcfg_valid(&decoded)) return false;
     *out = decoded;
     return true;
 }

@@ -11,7 +11,7 @@ extern "C" {
 
 typedef enum {
     PP_SCREEN_BADGE = 0,   // Work badge: identity card and QR code
-    PP_SCREEN_HABITS,      // Habit recorder: GitHub contribution heatmap
+    PP_SCREEN_HABITS,      // Habit check-ins shown as a heatmap
     PP_SCREEN_RECORDER,    // AI recorder: microphone to local gateway
     PP_SCREEN_COUNT,
 } pp_screen_t;

@@ -28,21 +28,17 @@
 #define PP_COL_SKY 0x60A5FA
 #define PP_COL_SURFACE 0x131C2E
 
-static const uint32_t PP_HEAT_COLORS[PP_HEATMAP_LEVELS] = {
-    0x1C2740, 0x0E7C6B, 0x14B8A6, 0x2DD4BF, 0xA7F3EB,
-};
-
 #define PP_STATUS_H 44
 #define PP_TABS_Y 282
 #define PP_CONTENT_Y PP_STATUS_H
 #define PP_CONTENT_H (PP_TABS_Y - PP_STATUS_H)
 
 static const char *const PP_PAGE_TITLES[PP_SCREEN_COUNT] = {
-    "LIN PASSPORT", "GITHUB HABITS", "AI RECORDER",
+    "LIN PASSPORT", "HABITS", "AI RECORDER",
 };
 static const char *const PP_PAGE_HINTS[PP_SCREEN_COUNT] = {
     "OK  QR code      hold  details",
-    "OK  sync      hold  switch view",
+    "OK  check in      hold  switch view",
     "OK  talk      hold  end session",
 };
 
@@ -64,15 +60,6 @@ static struct {
     lv_obj_t *qr, *caption, *big_qr, *big_url, *details;
     pp_qr_image_t qr_image, big_image;
 } s_badge;
-
-static struct {
-    lv_obj_t *total, *total_caption, *streak, *status, *placeholder;
-    lv_obj_t *year, *detail, *stats_rows[5][2];
-    lv_obj_t *month_labels[16];
-    unsigned month_label_count;
-    pp_heatmap_t data;
-    bool has_data;
-} s_habits;
 
 static struct {
     lv_obj_t *net_text, *gw_text, *orb, *orb_label, *detail, *level_bar, *timer;
@@ -293,20 +280,43 @@ void pp_ui_set_badge_profile(const pp_profile_t *profile) {
 }
 
 // ---------------------------------------------------------------------------
-// Habits page
+// Habits page: one habit, a check-in heatmap and a date view
 // ---------------------------------------------------------------------------
-#define PP_GRID_TOP 58          // header (total, streak, status) ends here
+#define PP_GRID_TOP 78          // header (name, date, streak) ends here
 #define PP_GRID_H (PP_CONTENT_H - PP_GRID_TOP)
 #define PP_YEAR_ORIGIN_X 12
-#define PP_YEAR_ORIGIN_Y 18
+#define PP_YEAR_ORIGIN_Y 0
 #define PP_YEAR_PITCH 8
-#define PP_YEAR_GAP 16
-#define PP_DETAIL_ORIGIN_X 24
-#define PP_DETAIL_ORIGIN_Y 20
-#define PP_DETAIL_PITCH 16
+#define PP_YEAR_GAP 14
+#define PP_DETAIL_ORIGIN_X 36
+#define PP_DETAIL_ORIGIN_Y 4
+#define PP_DETAIL_PITCH 14
 #define PP_DETAIL_WEEKS 12
 #define PP_YEAR_BLOCK_H (7 * PP_YEAR_PITCH)
 #define PP_LEGEND_Y (PP_YEAR_ORIGIN_Y + 2 * PP_YEAR_BLOCK_H + PP_YEAR_GAP + 10)
+#define PP_COL_DONE 0x14B8A6
+#define PP_COL_OPEN 0x1C2740
+#define PP_COL_FUTURE 0x141C2E
+
+static const char *const PP_MONTHS[] = {
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+};
+static const char *const PP_WEEKDAYS[] = {
+    "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat",
+};
+
+static struct {
+    lv_obj_t *name, *week_goal, *date_line, *streak, *total, *status;
+    lv_obj_t *year, *detail;
+    lv_obj_t *month_labels[16];
+    unsigned month_label_count;
+    lv_obj_t *stats[4][2];
+    lv_obj_t *date_card, *date_value, *date_note, *habit_line;
+    pp_habit_t data;
+    int32_t today;
+    bool assumed;
+    bool has_data;
+} s_habits;
 
 static void heatmap_draw(lv_event_t *e) {
     lv_obj_t *obj = (lv_obj_t *)lv_event_get_target(e);
@@ -318,42 +328,42 @@ static void heatmap_draw(lv_event_t *e) {
 
     lv_draw_rect_dsc_t dsc;
     lv_draw_rect_dsc_init(&dsc);
-    dsc.border_width = 0;
     dsc.radius = detail ? 3 : 2;
 
-    pp_heatmap_cell_t cell;
-    if (detail) {
-        const unsigned weeks = pp_heatmap_weeks(&s_habits.data);
-        const unsigned shown = weeks < PP_DETAIL_WEEKS ? weeks : PP_DETAIL_WEEKS;
-        for (unsigned w = 0; w < shown; ++w) {
-            for (unsigned d = 0; d < 7; ++d) {
-                if (!pp_heatmap_detail_cell(&s_habits.data, PP_DETAIL_ORIGIN_X, PP_DETAIL_ORIGIN_Y,
-                                            PP_DETAIL_PITCH, PP_DETAIL_WEEKS, w, d, &cell)) continue;
-                dsc.bg_color = col(PP_HEAT_COLORS[cell.level]);
-                lv_area_t area = {
-                    coords.x1 + cell.x, coords.y1 + cell.y,
-                    coords.x1 + cell.x + cell.w - 1, coords.y1 + cell.y + cell.h - 1,
-                };
-                lv_draw_rect(layer, &dsc, &area);
+    pp_habit_cell_t cell;
+    const unsigned weeks = s_habits.data.count / 7u;
+    for (unsigned w = 0; w < weeks; ++w) {
+        if (detail && w + PP_DETAIL_WEEKS < weeks) continue;
+        for (unsigned d = 0; d < 7; ++d) {
+            bool ok;
+            if (detail) {
+                // Newest `PP_DETAIL_WEEKS` weeks, drawn right-aligned.
+                const unsigned week_in_view = PP_DETAIL_WEEKS - (weeks - w);
+                ok = pp_habit_detail_cell(&s_habits.data, PP_DETAIL_ORIGIN_X, PP_DETAIL_ORIGIN_Y,
+                                          PP_DETAIL_PITCH, PP_DETAIL_WEEKS, week_in_view, d,
+                                          s_habits.today, &cell) != 0;
+            } else {
+                const unsigned split = pp_habit_year_split(&s_habits.data);
+                const unsigned block = w < split ? 0 : 1;
+                const unsigned in_block = block == 0 ? w : w - split;
+                ok = pp_habit_year_cell(&s_habits.data, PP_YEAR_ORIGIN_X, PP_YEAR_ORIGIN_Y,
+                                        PP_YEAR_PITCH, PP_YEAR_GAP, block, in_block, d,
+                                        s_habits.today, &cell);
             }
-        }
-    } else {
-        const unsigned weeks = pp_heatmap_weeks(&s_habits.data);
-        const unsigned split = pp_heatmap_year_split(&s_habits.data);
-        for (unsigned b = 0; b < 2; ++b) {
-            const unsigned in_block = b == 0 ? split : weeks - split;
-            for (unsigned w = 0; w < in_block; ++w) {
-                for (unsigned d = 0; d < 7; ++d) {
-                    if (!pp_heatmap_year_cell(&s_habits.data, PP_YEAR_ORIGIN_X, PP_YEAR_ORIGIN_Y,
-                                              PP_YEAR_PITCH, PP_YEAR_GAP, b, w, d, &cell)) continue;
-                    dsc.bg_color = col(PP_HEAT_COLORS[cell.level]);
-                    lv_area_t area = {
-                        coords.x1 + cell.x, coords.y1 + cell.y,
-                        coords.x1 + cell.x + cell.w - 1, coords.y1 + cell.y + cell.h - 1,
-                    };
-                    lv_draw_rect(layer, &dsc, &area);
-                }
+            if (!ok) continue;
+            dsc.border_width = 0;
+            dsc.bg_color = col(cell.done ? PP_COL_DONE : PP_COL_OPEN);
+            if (cell.day > s_habits.today) dsc.bg_color = col(PP_COL_FUTURE);
+            if (cell.today) {
+                dsc.border_width = 1;
+                dsc.border_color = col(PP_COL_AMBER);
+                dsc.border_opa = LV_OPA_COVER;
             }
+            lv_area_t area = {
+                coords.x1 + cell.x, coords.y1 + cell.y,
+                coords.x1 + cell.x + cell.w - 1, coords.y1 + cell.y + cell.h - 1,
+            };
+            lv_draw_rect(layer, &dsc, &area);
         }
     }
 }
@@ -368,16 +378,12 @@ static void clear_month_labels(void) {
     s_habits.month_label_count = 0;
 }
 
-static const char *const PP_MONTHS[] = {
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-};
-
 // Labels the first week of each new month above both year blocks.
 static void build_month_labels(void) {
     clear_month_labels();
     if (!s_habits.has_data) return;
-    const unsigned weeks = pp_heatmap_weeks(&s_habits.data);
-    const unsigned split = pp_heatmap_year_split(&s_habits.data);
+    const unsigned weeks = s_habits.data.count / 7u;
+    const unsigned split = pp_habit_year_split(&s_habits.data);
     int last_month = -1;
     for (unsigned w = 0; w < weeks && s_habits.month_label_count < 16; ++w) {
         char iso[11];
@@ -388,7 +394,7 @@ static void build_month_labels(void) {
         const unsigned block = w < split ? 0 : 1;
         const unsigned in_block = w < split ? w : w - split;
         const int x = PP_YEAR_ORIGIN_X + (int)in_block * PP_YEAR_PITCH;
-        const int y = PP_YEAR_ORIGIN_Y + (block == 0 ? 0 : 7 * PP_YEAR_PITCH + PP_YEAR_GAP) - 14;
+        const int y = PP_YEAR_ORIGIN_Y + (block == 0 ? 0 : 7 * PP_YEAR_PITCH + PP_YEAR_GAP) - 13;
         if (x > 200) continue;   // no room for the label; skip the last weeks
         lv_obj_t *lab = label(s_habits.year, PP_MONTHS[month < 12 ? month : 0], &lv_font_montserrat_12,
                               PP_COL_MUTED, LV_TEXT_ALIGN_LEFT);
@@ -399,31 +405,22 @@ static void build_month_labels(void) {
 
 static void habits_show_view(void) {
     const bool empty = !s_habits.has_data;
-    if (empty) lv_obj_remove_flag(s_habits.placeholder, LV_OBJ_FLAG_HIDDEN);
-    else lv_obj_add_flag(s_habits.placeholder, LV_OBJ_FLAG_HIDDEN);
-    if (empty) {
-        lv_obj_add_flag(s_habits.year, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_habits.detail, LV_OBJ_FLAG_HIDDEN);
-        for (unsigned i = 0; i < 5; ++i) {
-            lv_obj_add_flag(s_habits.stats_rows[i][0], LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(s_habits.stats_rows[i][1], LV_OBJ_FLAG_HIDDEN);
-        }
-        return;
-    }
-    const bool year = s_habits_view == PP_VIEW_0;
-    const bool detail = s_habits_view == PP_VIEW_1;
-    const bool stats = s_habits_view == PP_VIEW_2;
+    const bool year = s_habits_view == PP_VIEW_0 && !empty;
+    const bool detail = s_habits_view == PP_VIEW_1 && !empty;
+    const bool date = s_habits_view == PP_VIEW_2 || empty;
     if (year) lv_obj_remove_flag(s_habits.year, LV_OBJ_FLAG_HIDDEN);
     else lv_obj_add_flag(s_habits.year, LV_OBJ_FLAG_HIDDEN);
     if (detail) lv_obj_remove_flag(s_habits.detail, LV_OBJ_FLAG_HIDDEN);
     else lv_obj_add_flag(s_habits.detail, LV_OBJ_FLAG_HIDDEN);
-    for (unsigned i = 0; i < 5; ++i) {
-        if (stats) {
-            lv_obj_remove_flag(s_habits.stats_rows[i][0], LV_OBJ_FLAG_HIDDEN);
-            lv_obj_remove_flag(s_habits.stats_rows[i][1], LV_OBJ_FLAG_HIDDEN);
+    if (date) lv_obj_remove_flag(s_habits.date_card, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(s_habits.date_card, LV_OBJ_FLAG_HIDDEN);
+    for (unsigned i = 0; i < 4; ++i) {
+        if (detail) {
+            lv_obj_remove_flag(s_habits.stats[i][0], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(s_habits.stats[i][1], LV_OBJ_FLAG_HIDDEN);
         } else {
-            lv_obj_add_flag(s_habits.stats_rows[i][0], LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(s_habits.stats_rows[i][1], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(s_habits.stats[i][0], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(s_habits.stats[i][1], LV_OBJ_FLAG_HIDDEN);
         }
     }
     lv_obj_invalidate(s_habits.year);
@@ -436,71 +433,63 @@ void pp_ui_set_habits_view(pp_view_t view) {
 }
 
 static void habits_fill_stats(void) {
-    static const char *const keys[5] = {
-        "Total", "Active days", "Longest run", "Current run", "Busiest day",
+    static const char *const keys[4] = {
+        "This week", "This month", "Longest run", "Total",
     };
-    for (unsigned i = 0; i < 5; ++i) {
-        set_label(s_habits.stats_rows[i][0], keys[i]);
-    }
+    for (unsigned i = 0; i < 4; ++i) set_label(s_habits.stats[i][0], keys[i]);
     if (!s_habits.has_data) {
-        for (unsigned i = 0; i < 5; ++i) set_label(s_habits.stats_rows[i][1], "--");
+        for (unsigned i = 0; i < 4; ++i) set_label(s_habits.stats[i][1], "--");
         return;
     }
-    pp_heatmap_stats_t st;
-    pp_heatmap_stats(&s_habits.data, &st);
+    pp_habit_stats_t st;
+    pp_habit_stats(&s_habits.data, s_habits.today, &st);
     char text[48];
+    snprintf(text, sizeof(text), "%lu / %u", (unsigned long)st.week_count,
+             (unsigned)s_habits.data.target_per_week);
+    set_label(s_habits.stats[0][1], text);
+    snprintf(text, sizeof(text), "%lu", (unsigned long)st.month_count);
+    set_label(s_habits.stats[1][1], text);
+    snprintf(text, sizeof(text), "%lu days", (unsigned long)st.longest_streak);
+    set_label(s_habits.stats[2][1], text);
     snprintf(text, sizeof(text), "%lu", (unsigned long)st.total);
-    set_label(s_habits.stats_rows[0][1], text);
-    snprintf(text, sizeof(text), "%lu of %u", (unsigned long)st.active_days, (unsigned)s_habits.data.count);
-    set_label(s_habits.stats_rows[1][1], text);
-    if (st.longest_streak == 0) {
-        set_label(s_habits.stats_rows[2][1], "--");
-    } else {
-        char iso[11];
-        pp_days_to_date(s_habits.data.start_day + st.longest_end - (int32_t)st.longest_streak + 1, iso);
-        snprintf(text, sizeof(text), "%lu days, from %s", (unsigned long)st.longest_streak, iso + 5);
-        set_label(s_habits.stats_rows[2][1], text);
-    }
-    snprintf(text, sizeof(text), "%lu days", (unsigned long)st.current_streak);
-    set_label(s_habits.stats_rows[3][1], text);
-    if (st.busiest_index < 0) {
-        set_label(s_habits.stats_rows[4][1], "--");
-    } else {
-        char iso[11];
-        pp_days_to_date(s_habits.data.start_day + st.busiest_index, iso);
-        snprintf(text, sizeof(text), "%lu on %s", (unsigned long)st.busiest, iso + 5);
-        set_label(s_habits.stats_rows[4][1], text);
-    }
+    set_label(s_habits.stats[3][1], text);
 }
 
-void pp_ui_set_habits_data(const pp_heatmap_t *heatmap) {
-    s_habits.has_data = !pp_heatmap_empty(heatmap);
-    if (s_habits.has_data) s_habits.data = *heatmap;
+void pp_ui_set_habits_data(const pp_habit_t *habit, int32_t today, bool assumed) {
+    s_habits.today = today;
+    s_habits.assumed = assumed;
+    s_habits.has_data = pp_habit_valid(habit);
+    if (s_habits.has_data) s_habits.data = *habit;
+
+    char iso[11];
+    pp_days_to_date(today, iso);
     char text[64];
+    snprintf(text, sizeof(text), "%s %s%s", PP_WEEKDAYS[pp_day_of_week(today) % 7u], iso,
+             assumed ? "  (assumed)" : "");
+    set_label(s_habits.date_line, text);
+    set_label(s_habits.date_value, iso);
+    set_label(s_habits.date_note, assumed
+              ? "Date assumed after power loss.\nUP / DOWN: -1 / +1 day\nOK: confirm"
+              : "UP / DOWN: -1 / +1 day\nOK: confirm\nhold OK: open setup");
+
     if (s_habits.has_data) {
-        pp_heatmap_stats_t st;
-        pp_heatmap_stats(&s_habits.data, &st);
-        snprintf(text, sizeof(text), "%lu", (unsigned long)st.total);
+        pp_habit_stats_t st;
+        pp_habit_stats(&s_habits.data, today, &st);
+        set_label(s_habits.name, s_habits.data.name);
+        snprintf(text, sizeof(text), "%lu-day streak", (unsigned long)st.current_streak);
+        set_label(s_habits.streak, text);
+        snprintf(text, sizeof(text), "%lu total", (unsigned long)st.total);
         set_label(s_habits.total, text);
-        set_label(s_habits.total_caption, "contributions");
-        if (st.current_streak > 0) {
-            snprintf(text, sizeof(text), "%lu-day streak", (unsigned long)st.current_streak);
-            set_label(s_habits.streak, text);
-        } else {
-            set_label(s_habits.streak, "no streak");
-        }
-        char from[11], to[11];
-        pp_days_to_date(s_habits.data.start_day, from);
-        pp_days_to_date(s_habits.data.start_day + (int32_t)s_habits.data.count - 1, to);
-        snprintf(text, sizeof(text), "%s %s  -  %s %s", from + 5, from, to + 5, to);
-        set_label(s_habits.placeholder, text);
+        snprintf(text, sizeof(text), "goal %u / week", (unsigned)s_habits.data.target_per_week);
+        set_label(s_habits.week_goal, text);
+        snprintf(text, sizeof(text), "Habit  %s", s_habits.data.name);
+        set_label(s_habits.habit_line, text);
     } else {
-        set_label(s_habits.total, "--");
-        set_label(s_habits.total_caption, "contributions");
+        set_label(s_habits.name, PP_HABIT_DEFAULT_NAME);
         set_label(s_habits.streak, "");
-        set_label(s_habits.placeholder,
-                  "No contribution data yet.\nConnect Wi-Fi in setup, then press OK to sync "
-                  "from GitHub through the heatmap proxy.");
+        set_label(s_habits.total, "");
+        set_label(s_habits.week_goal, "");
+        set_label(s_habits.habit_line, "Habit  " PP_HABIT_DEFAULT_NAME);
     }
     build_month_labels();
     habits_fill_stats();
@@ -514,64 +503,78 @@ void pp_ui_set_habits_status(const char *text) {
 static void build_habits(void) {
     lv_obj_t *page = s_page[PP_SCREEN_HABITS];
 
-    s_habits.total = label(page, "--", &lv_font_montserrat_28, PP_COL_ACCENT, LV_TEXT_ALIGN_LEFT);
-    lv_obj_set_pos(s_habits.total, 16, 6);
-    s_habits.total_caption = label(page, "contributions", &lv_font_montserrat_12, PP_COL_MUTED, LV_TEXT_ALIGN_LEFT);
-    lv_obj_set_pos(s_habits.total_caption, 16, 40);
-    s_habits.streak = label(page, "", &lv_font_montserrat_14, PP_COL_AMBER, LV_TEXT_ALIGN_RIGHT);
-    lv_obj_set_pos(s_habits.streak, 120, 14);
-    lv_obj_set_width(s_habits.streak, 104);
-    s_habits.status = label(page, "", &lv_font_montserrat_12, PP_COL_MUTED, LV_TEXT_ALIGN_RIGHT);
-    lv_obj_set_pos(s_habits.status, 60, 34);
-    lv_obj_set_width(s_habits.status, 164);
+    s_habits.name = label(page, PP_HABIT_DEFAULT_NAME, &lv_font_montserrat_14, 0xE5E7EB, LV_TEXT_ALIGN_LEFT);
+    lv_obj_set_pos(s_habits.name, 16, 4);
+    lv_obj_set_width(s_habits.name, 150);
+    s_habits.week_goal = label(page, "", &lv_font_montserrat_12, PP_COL_AMBER, LV_TEXT_ALIGN_RIGHT);
+    lv_obj_set_pos(s_habits.week_goal, 150, 6);
+    lv_obj_set_width(s_habits.week_goal, 74);
+    s_habits.date_line = label(page, "", &lv_font_montserrat_12, PP_COL_MUTED, LV_TEXT_ALIGN_LEFT);
+    lv_obj_set_pos(s_habits.date_line, 16, 26);
+    lv_obj_set_width(s_habits.date_line, 120);
+    s_habits.status = label(page, "", &lv_font_montserrat_12, PP_COL_AMBER, LV_TEXT_ALIGN_RIGHT);
+    lv_obj_set_pos(s_habits.status, 100, 26);
+    lv_obj_set_width(s_habits.status, 124);
+    s_habits.streak = label(page, "", &lv_font_montserrat_20, PP_COL_ACCENT, LV_TEXT_ALIGN_LEFT);
+    lv_obj_set_pos(s_habits.streak, 16, 46);
+    lv_obj_set_width(s_habits.streak, 140);
+    s_habits.total = label(page, "", &lv_font_montserrat_12, PP_COL_MUTED, LV_TEXT_ALIGN_RIGHT);
+    lv_obj_set_pos(s_habits.total, 150, 54);
+    lv_obj_set_width(s_habits.total, 74);
 
-    s_habits.placeholder = label(page, "", &lv_font_montserrat_12, PP_COL_MUTED, LV_TEXT_ALIGN_CENTER);
-    lv_obj_set_pos(s_habits.placeholder, 16, 110);
-    lv_obj_set_width(s_habits.placeholder, 208);
-    lv_label_set_long_mode(s_habits.placeholder, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_line_space(s_habits.placeholder, 4, 0);
-
+    // Year view: two half-year blocks of 7x7 px cells.
     s_habits.year = box(page, 0, PP_GRID_TOP, 240, PP_GRID_H, PP_COL_BG, 0);
     lv_obj_set_style_bg_opa(s_habits.year, LV_OPA_TRANSP, 0);
     lv_obj_add_event_cb(s_habits.year, heatmap_draw, LV_EVENT_DRAW_MAIN, NULL);
     lv_obj_set_user_data(s_habits.year, NULL);
+    box(s_habits.year, 84, PP_LEGEND_Y, 8, 8, PP_COL_DONE, 2);
+    lv_obj_t *legend = label(s_habits.year, "done      today", &lv_font_montserrat_12, PP_COL_MUTED, LV_TEXT_ALIGN_LEFT);
+    lv_obj_set_pos(legend, 96, PP_LEGEND_Y - 3);
+    (void)legend;
 
-    // Legend under the year view.
-    const char *legend[5] = { "0", "1", "2", "3", "4+" };
-    for (unsigned i = 0; i < 5; ++i) {
-        box(s_habits.year, 56 + (int)i * 30, PP_LEGEND_Y, 8, 8, PP_HEAT_COLORS[i], 2);
-        lv_obj_t *lab = label(s_habits.year, legend[i], &lv_font_montserrat_12, PP_COL_MUTED, LV_TEXT_ALIGN_LEFT);
-        lv_obj_set_pos(lab, 68 + (int)i * 30, PP_LEGEND_Y - 3);
-    }
-
+    // Detail view: the last 12 weeks at reading size plus statistics.
     s_habits.detail = box(page, 0, PP_GRID_TOP, 240, PP_GRID_H, PP_COL_BG, 0);
     lv_obj_set_style_bg_opa(s_habits.detail, LV_OPA_TRANSP, 0);
     lv_obj_add_event_cb(s_habits.detail, heatmap_draw, LV_EVENT_DRAW_MAIN, NULL);
     lv_obj_set_user_data(s_habits.detail, (void *)1);
     lv_obj_add_flag(s_habits.detail, LV_OBJ_FLAG_HIDDEN);
-    // Weekday hints (Monday / Wednesday / Friday) sit left of the grid.
-    const char *const weekdays[3] = { "M", "W", "F" };
+    static const char *const weekday_hints[3] = { "M", "W", "F" };
     for (unsigned i = 0; i < 3; ++i) {
-        lv_obj_t *lab = label(s_habits.detail, weekdays[i], &lv_font_montserrat_12, PP_COL_MUTED, LV_TEXT_ALIGN_CENTER);
-        lv_obj_set_pos(lab, 6, PP_DETAIL_ORIGIN_Y + 2 + (int)(i * 2) * PP_DETAIL_PITCH);
+        lv_obj_t *lab = label(s_habits.detail, weekday_hints[i], &lv_font_montserrat_12,
+                              PP_COL_MUTED, LV_TEXT_ALIGN_CENTER);
+        lv_obj_set_pos(lab, 16, PP_DETAIL_ORIGIN_Y + 2 + (int)(i * 2) * PP_DETAIL_PITCH);
     }
     lv_obj_t *detail_caption = label(s_habits.detail, "last 12 weeks", &lv_font_montserrat_12, PP_COL_MUTED, LV_TEXT_ALIGN_CENTER);
-    lv_obj_set_pos(detail_caption, 0, PP_DETAIL_ORIGIN_Y + 7 * PP_DETAIL_PITCH + 10);
+    lv_obj_set_pos(detail_caption, 0, PP_DETAIL_ORIGIN_Y + 7 * PP_DETAIL_PITCH + 8);
     lv_obj_set_width(detail_caption, 240);
-
-    // Stats view rows.
-    for (unsigned i = 0; i < 5; ++i) {
-        s_habits.stats_rows[i][0] = label(page, "", &lv_font_montserrat_12, PP_COL_MUTED, LV_TEXT_ALIGN_LEFT);
-        lv_obj_set_pos(s_habits.stats_rows[i][0], 16, 72 + (int)i * 36);
-        lv_obj_set_width(s_habits.stats_rows[i][0], 90);
-        s_habits.stats_rows[i][1] = label(page, "", &lv_font_montserrat_14, PP_COL_INK, LV_TEXT_ALIGN_LEFT);
-        lv_obj_set_pos(s_habits.stats_rows[i][1], 16, 88 + (int)i * 36);
-        lv_obj_set_width(s_habits.stats_rows[i][1], 208);
-        lv_obj_set_style_text_color(s_habits.stats_rows[i][1], col(0xE5E7EB), 0);
+    for (unsigned i = 0; i < 4; ++i) {
+        const int row_y = PP_DETAIL_ORIGIN_Y + 7 * PP_DETAIL_PITCH + 34 + (int)(i / 2) * 34;
+        const int col_x = (i % 2) * 108 + 16;
+        s_habits.stats[i][0] = label(page, "", &lv_font_montserrat_12, PP_COL_MUTED, LV_TEXT_ALIGN_LEFT);
+        lv_obj_set_pos(s_habits.stats[i][0], col_x, row_y);
+        lv_obj_set_width(s_habits.stats[i][0], 100);
+        s_habits.stats[i][1] = label(page, "", &lv_font_montserrat_14, 0xE5E7EB, LV_TEXT_ALIGN_LEFT);
+        lv_obj_set_pos(s_habits.stats[i][1], col_x, row_y + 14);
+        lv_obj_set_width(s_habits.stats[i][1], 100);
     }
-    pp_heatmap_t empty;
-    memset(&empty, 0, sizeof(empty));
-    pp_ui_set_habits_data(&empty);
+
+    // Date view (also the placeholder before the first record exists).
+    s_habits.date_card = box(page, 16, PP_GRID_TOP + 4, 208, 150, PP_COL_SURFACE, 16);
+    s_habits.date_value = label(s_habits.date_card, "", &lv_font_montserrat_20, 0xE5E7EB, LV_TEXT_ALIGN_CENTER);
+    lv_obj_set_pos(s_habits.date_value, 0, 14);
+    lv_obj_set_width(s_habits.date_value, 208);
+    s_habits.date_note = label(s_habits.date_card, "", &lv_font_montserrat_12, PP_COL_MUTED, LV_TEXT_ALIGN_CENTER);
+    lv_obj_set_pos(s_habits.date_note, 14, 48);
+    lv_obj_set_width(s_habits.date_note, 180);
+    lv_label_set_long_mode(s_habits.date_note, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_line_space(s_habits.date_note, 3, 0);
+    s_habits.habit_line = label(s_habits.date_card, "", &lv_font_montserrat_12, PP_COL_AMBER, LV_TEXT_ALIGN_CENTER);
+    lv_obj_set_pos(s_habits.habit_line, 8, 120);
+    lv_obj_set_width(s_habits.habit_line, 192);
+
+    pp_habit_t none;
+    memset(&none, 0, sizeof(none));
+    pp_ui_set_habits_data(&none, 0, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -715,7 +718,7 @@ static void build_setup_overlay(void) {
     s_setup.ap_name = label(s_setup.panel, "LinPassport", &lv_font_montserrat_14, 0xE5E7EB, LV_TEXT_ALIGN_LEFT);
     lv_obj_set_pos(s_setup.ap_name, 14, 66);
     lv_obj_t *l2 = label(s_setup.panel, "Then open http://192.168.4.1 and enter your Wi-Fi, "
-                                        "the recorder gateway and the heatmap proxy.",
+                                        "the recorder gateway and your habit name.",
                          &lv_font_montserrat_12, PP_COL_MUTED, LV_TEXT_ALIGN_LEFT);
     lv_obj_set_pos(l2, 14, 92);
     lv_obj_set_width(l2, 180);

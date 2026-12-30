@@ -43,6 +43,12 @@ const char *pp_net_setup_ssid(void); // access point name while PP_NET_SETUP_AP
 // credentials: stores them and drops the access point.
 void pp_net_setup_accepted(const pp_netcfg_t *config);
 
+// Raises the setup access point alongside the running station so the owner
+// can change Wi-Fi, gateway or habit settings; closes it again with close.
+esp_err_t pp_net_open_setup(void);
+void pp_net_close_setup(void);
+bool pp_net_setup_open(void);
+
 #ifdef __cplusplus
 }
 #endif

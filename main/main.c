@@ -1,11 +1,11 @@
 // main/main.c — Lin Passport: the owner's personal AI Passport application.
 //
-// Three pages share the screen: a work badge, a GitHub contribution heatmap
-// (habits) and an AI recorder that streams microphone audio to the local
-// gateway. This file is the lifecycle owner: it starts the BSP, runs the
-// application task that owns navigation, the recorder session state machine
-// and all LVGL updates, and routes events from the button, Wi-Fi, WebSocket
-// and heatmap-sync tasks into that task through one queue.
+// Three pages share the screen: a work badge, a habit check-in heatmap and an
+// AI recorder that streams microphone audio to the local gateway. This file is
+// the lifecycle owner: it starts the BSP, runs the application task that owns
+// navigation, the date clock, the habit record, the recorder session state
+// machine and all LVGL updates, and routes events from the button, Wi-Fi,
+// WebSocket and SNTP into that task through one queue.
 #include "bsp_audio.h"
 #include "bsp_battery.h"
 #include "bsp_button.h"
@@ -13,6 +13,7 @@
 #include "bsp_i2c.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_sntp.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -20,8 +21,9 @@
 #include "freertos/task.h"
 #include "lvgl.h"
 #include "pp_audio.h"
+#include "pp_clock.h"
 #include "pp_gateway.h"
-#include "pp_heatmap_sync.h"
+#include "pp_habit.h"
 #include "pp_nav.h"
 #include "pp_net.h"
 #include "pp_pcm.h"
@@ -30,8 +32,13 @@
 #include "pp_store.h"
 #include "pp_ui.h"
 #include <string.h>
+#include <time.h>
 
 static const char *TAG = "lin_passport";
+
+#ifndef PP_SELFTEST
+#define PP_SELFTEST 0
+#endif
 
 #define APP_QUEUE_DEPTH 16
 #define APP_TASK_STACK 6144
@@ -39,12 +46,12 @@ static const char *TAG = "lin_passport";
 #define SESSION_END_TIMEOUT_US (3 * 1000 * 1000)
 #define SESSION_TICK_MS 100
 #define BATTERY_PERIOD_S 10
+#define HABIT_WEEKS 53
 
 typedef enum {
     MSG_KEY = 1,
     MSG_NET_STATE,
     MSG_GATEWAY,
-    MSG_HEATMAP_RESULT,
     MSG_TICK,
 } msg_type_t;
 
@@ -54,7 +61,6 @@ typedef struct {
     int b;
     bool flag;
     char action[32];
-    const void *ptr;
 } app_msg_t;
 
 static QueueHandle_t s_queue;
@@ -65,12 +71,15 @@ static volatile bool s_ready;
 static pp_nav_t s_nav;
 static pp_session_t s_session;
 static pp_profile_t s_profile;
-static pp_heatmap_t s_heatmap;
+static pp_habit_t s_habit;
+static pp_clock_t s_clock;
 static pp_netcfg_t s_netcfg;
 static pp_net_state_t s_net_state = PP_NET_DOWN;
+static int32_t s_today;
 static int64_t s_session_started_us;
 static int64_t s_end_requested_us;
 static bool s_setup_overlay_visible;
+static bool s_sntp_started;
 
 // ---------------------------------------------------------------------------
 // Producers: these run in foreign tasks and only enqueue.
@@ -105,26 +114,165 @@ static void on_gateway_pcm(const uint8_t *pcm, size_t bytes, void *user) {
     pp_audio_receive(pcm, bytes);
 }
 
-static void on_heatmap_sync(esp_err_t result, const pp_heatmap_t *data, void *user) {
-    (void)user;
-    if (result == ESP_OK && data) {
-        if (bsp_lvgl_lock(500)) {
-            pp_ui_set_habits_data(data);
-            bsp_lvgl_unlock();
-        }
-        s_heatmap = *data;
-    }
-    if (!s_ready || !s_queue) return;
-    app_msg_t msg = { .type = MSG_HEATMAP_RESULT, .a = (int)result };
-    (void)xQueueSend(s_queue, &msg, 0);
-}
-
 static void on_tick(void *arg) {
     (void)arg;
     if (!s_ready || !s_queue) return;
     app_msg_t msg = { .type = MSG_TICK };
     (void)xQueueSend(s_queue, &msg, 0);
 }
+
+// ---------------------------------------------------------------------------
+// Date clock and habit record
+// ---------------------------------------------------------------------------
+static int64_t now_unix(void) {
+    return (int64_t)time(NULL);
+}
+
+// Build date ("Dec 29 2026" from __DATE__) is the first-boot default date.
+static int32_t build_date_day(void) {
+    static const char *months[] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    };
+    const char *d = __DATE__;   // "Mmm dd yyyy"
+    int month = 0;
+    for (int i = 0; i < 12; ++i) {
+        if (strncmp(d, months[i], 3) == 0) month = i + 1;
+    }
+    int day = (d[4] == ' ' ? 0 : d[4] - '0') * 10 + (d[5] - '0');
+    int year = (d[7] - '0') * 1000 + (d[8] - '0') * 100 + (d[9] - '0') * 10 + (d[10] - '0');
+    char iso[11];
+    snprintf(iso, sizeof(iso), "%04d-%02d-%02d", year, month, day);
+    int32_t days = 0;
+    return pp_date_to_days(iso, &days) ? days : 0;
+}
+
+static void habit_apply_settings(void) {
+    bool changed = false;
+    const char *wanted = s_netcfg.habit[0] ? s_netcfg.habit : PP_HABIT_DEFAULT_NAME;
+    if (strcmp(s_habit.name, wanted) != 0) {
+        snprintf(s_habit.name, sizeof(s_habit.name), "%s", wanted);
+        changed = true;
+    }
+    const uint8_t target = s_netcfg.target_per_week ? s_netcfg.target_per_week : PP_HABIT_DEFAULT_TARGET;
+    if (s_habit.target_per_week != target) {
+        s_habit.target_per_week = target;
+        changed = true;
+    }
+    if (changed) {
+        esp_err_t err = pp_store_habit_save(&s_habit);
+        if (err != ESP_OK) ESP_LOGW(TAG, "Habit settings not stored: %s", esp_err_to_name(err));
+    }
+}
+
+// Loads (or creates) the record, moves its window to today and applies the
+// configured name/goal. Returns true when the record changed on storage.
+static bool habit_prepare(void) {
+    pp_store_habit_load(&s_habit);
+    if (!pp_habit_valid(&s_habit)) {
+        pp_habit_init(&s_habit, s_netcfg.habit, s_netcfg.target_per_week, s_today, HABIT_WEEKS);
+        ESP_LOGI(TAG, "Habit record created: \"%s\" goal %u/week",
+                 s_habit.name, (unsigned)s_habit.target_per_week);
+        return pp_store_habit_save(&s_habit) == ESP_OK;
+    }
+    const unsigned shifted = pp_habit_roll(&s_habit, s_today);
+    habit_apply_settings();
+    if (shifted == 0) return false;
+    ESP_LOGI(TAG, "Habit window moved %u day(s) forward", shifted);
+    return pp_store_habit_save(&s_habit) == ESP_OK;
+}
+
+static void habit_log_state(const char *why) {
+    if (!pp_habit_valid(&s_habit)) return;
+    pp_habit_stats_t st;
+    pp_habit_stats(&s_habit, s_today, &st);
+    char iso[11];
+    pp_days_to_date(s_today, iso);
+    ESP_LOGI(TAG, "Habit \"%s\" %s: today %s done=%d streak=%lu longest=%lu total=%lu",
+             s_habit.name, why, iso, st.today_done ? 1 : 0,
+             (unsigned long)st.current_streak, (unsigned long)st.longest_streak,
+             (unsigned long)st.total);
+}
+
+static void clock_save(void) {
+    esp_err_t err = pp_store_clock_save(&s_clock);
+    if (err != ESP_OK) ESP_LOGW(TAG, "Clock not stored: %s", esp_err_to_name(err));
+}
+
+// Re-anchors the clock when network time arrives, so the date follows real
+// time from then on (across midnight and software resets until power is lost).
+static void sntp_start(void) {
+    if (s_sntp_started) return;
+    esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
+    esp_sntp_setservername(0, "pool.ntp.org");
+    esp_sntp_setservername(1, "ntp.aliyun.com");
+    esp_sntp_init();
+    s_sntp_started = true;
+    ESP_LOGI(TAG, "Network time requested");
+}
+
+static void ui_refresh_habits(void) {
+    pp_ui_set_habits_data(&s_habit, s_today, s_clock.assumed);
+}
+
+// Handles day changes (midnight, network time arriving). Returns true when
+// the displayed date changed.
+static bool clock_tick(void) {
+    const int64_t now = now_unix();
+    int32_t today = pp_clock_today(&s_clock, now);
+    if (!s_clock.real_time && now >= PP_CLOCK_REAL_TIME_MIN) {
+        pp_clock_sync(&s_clock, now);
+        today = pp_clock_today(&s_clock, now);
+        s_today = today;
+        ESP_LOGI(TAG, "Network time accepted");
+        habit_prepare();
+        clock_save();
+        return true;
+    }
+    if (today == s_today) return false;
+    s_today = today;
+    pp_clock_touch(&s_clock, today);
+    clock_save();
+    habit_prepare();
+    return true;
+}
+
+static void clock_boot(void) {
+    const int64_t now = now_unix();
+    pp_store_clock_load(&s_clock);
+    if (!s_clock.valid) pp_clock_first_boot(&s_clock, build_date_day(), now);
+    s_today = pp_clock_boot(&s_clock, now);
+    pp_clock_touch(&s_clock, s_today);
+    clock_save();
+    char iso[11];
+    pp_days_to_date(s_today, iso);
+    ESP_LOGI(TAG, "Clock: today %s%s", iso, s_clock.assumed ? " (assumed)" : "");
+}
+
+#if PP_SELFTEST
+// Builds with PP_SELFTEST=1 check today in on the first boot and verify on the
+// next that the record came back from NVS, then undo the check-in so the
+// owner's history stays clean.
+static void habit_selftest(void) {
+    if (!pp_habit_valid(&s_habit)) {
+        ESP_LOGE("selftest", "no habit record");
+        return;
+    }
+    pp_habit_stats_t st;
+    pp_habit_stats(&s_habit, s_today, &st);
+    if (!st.today_done) {
+        (void)pp_habit_toggle(&s_habit, s_today);
+        const esp_err_t err = pp_store_habit_save(&s_habit);
+        ESP_LOGI("selftest", "STEP 1: checked in %ld, stored (%s); reset the device to verify",
+                 (long)s_today, esp_err_to_name(err));
+    } else {
+        ESP_LOGI("selftest", "STEP 2: check-in for %ld persisted across reset: total=%lu streak=%lu",
+                 (long)s_today, (unsigned long)st.total, (unsigned long)st.current_streak);
+        (void)pp_habit_toggle(&s_habit, s_today);
+        const esp_err_t err = pp_store_habit_save(&s_habit);
+        ESP_LOGI("selftest", "STEP 2: undone again and stored (%s)", esp_err_to_name(err));
+    }
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // Session effects
@@ -153,11 +301,9 @@ static void apply_effects(unsigned effects) {
         s_session_started_us = esp_timer_get_time();
         pp_audio_set_mic(false);
         if (pp_gateway_open(s_netcfg.gateway) != ESP_OK) {
-            // Report the failure through the same path as a socket error.
             pp_session_handle(&s_session, PP_SESSION_TRANSPORT_DISCONNECTED, NULL, false);
         }
     }
-    // Downlink is accepted exactly while the session says so.
     pp_audio_set_accept(s_session.accept_audio, false);
 }
 
@@ -184,25 +330,52 @@ static void badge_action(bool primary) {
     pp_ui_set_badge_view(view);
 }
 
-static void habits_action(bool primary) {
-    if (!primary) return;
-    if (!pp_netcfg_valid(&s_netcfg) || !s_netcfg.heatmap[0]) {
-        pp_ui_set_habits_status("Set up the heatmap proxy first");
+static bool habits_adjust_date(int delta_days) {
+    const int64_t now = now_unix();
+    pp_clock_adjust(&s_clock, delta_days, now);
+    s_today = pp_clock_today(&s_clock, now);
+    pp_clock_touch(&s_clock, s_today);
+    clock_save();
+    (void)habit_prepare();
+    ui_refresh_habits();
+    char iso[11];
+    pp_days_to_date(s_today, iso);
+    ESP_LOGI(TAG, "Date adjusted by %+d: now %s", delta_days, iso);
+    return true;
+}
+
+static void habits_primary(void) {
+    if (s_nav.view[PP_SCREEN_HABITS] == PP_VIEW_2) {
+        pp_clock_confirm(&s_clock, s_today, now_unix());
+        clock_save();
+        ui_refresh_habits();
+        pp_ui_set_habits_status("Date confirmed");
+        ESP_LOGI(TAG, "Date confirmed by the owner");
         return;
     }
-    if (s_net_state != PP_NET_CONNECTED) {
-        pp_ui_set_habits_status("Wi-Fi not connected");
+    if (!pp_habit_toggle(&s_habit, s_today)) {
+        pp_ui_set_habits_status("Out of range");
         return;
     }
-    if (pp_heatmap_sync_busy()) {
-        pp_ui_set_habits_status("Syncing...");
+    const esp_err_t err = pp_store_habit_save(&s_habit);
+    ui_refresh_habits();
+    pp_ui_set_habits_status(pp_habit_is_done(&s_habit, s_today) ? "Checked in" : "Removed");
+    habit_log_state(err == ESP_OK ? "updated" : "NOT stored");
+}
+
+static void habits_secondary(void) {
+    if (s_nav.view[PP_SCREEN_HABITS] == PP_VIEW_2) {
+        // Date view: holding OK opens or closes the setup network so the
+        // habit name, goal, Wi-Fi and gateway can be changed.
+        if (pp_net_setup_open()) {
+            pp_net_close_setup();
+        } else {
+            (void)pp_net_open_setup();
+        }
         return;
     }
-    if (pp_heatmap_sync_start(s_netcfg.heatmap, on_heatmap_sync, NULL) == ESP_OK) {
-        pp_ui_set_habits_status("Syncing...");
-    } else {
-        pp_ui_set_habits_status("Sync busy or out of memory");
-    }
+    s_nav.view[PP_SCREEN_HABITS] = pp_nav_next_view(s_nav.view[PP_SCREEN_HABITS]);
+    pp_ui_set_habits_view(s_nav.view[PP_SCREEN_HABITS]);
 }
 
 static void recorder_action(bool primary) {
@@ -236,34 +409,38 @@ static void handle_key(const app_msg_t *msg) {
     } else if (ev == BSP_BTN_LONG && btn == BSP_BTN_OK) {
         input = PP_NAV_INPUT_OK_LONG;
     }
+    // On the date view, UP/DOWN nudge the date instead of switching pages.
+    const bool date_view = s_nav.screen == PP_SCREEN_HABITS &&
+                           s_nav.view[PP_SCREEN_HABITS] == PP_VIEW_2;
+    if (date_view && ev == BSP_BTN_CLICK && (btn == BSP_BTN_UP || btn == BSP_BTN_DOWN)) {
+        habits_adjust_date(btn == BSP_BTN_UP ? -1 : 1);
+        return;
+    }
     const pp_nav_result_t result = pp_nav_handle(&s_nav, input);
 
-    if (!bsp_lvgl_lock(250)) return;
-    if (result.screen_changed) {
-        pp_ui_set_page(s_nav.screen);
-        if (s_nav.screen == PP_SCREEN_HABITS) {
+    if (bsp_lvgl_lock(250)) {
+        if (result.screen_changed) {
+            pp_ui_set_page(s_nav.screen);
+            if (s_nav.screen == PP_SCREEN_HABITS) pp_ui_set_habits_view(s_nav.view[PP_SCREEN_HABITS]);
+            if (s_nav.screen == PP_SCREEN_BADGE) pp_ui_set_badge_view(s_nav.view[PP_SCREEN_BADGE]);
+        }
+        if (result.view_changed && s_nav.screen == PP_SCREEN_HABITS) {
             pp_ui_set_habits_view(s_nav.view[PP_SCREEN_HABITS]);
         }
-        if (s_nav.screen == PP_SCREEN_BADGE) {
-            pp_ui_set_badge_view(s_nav.view[PP_SCREEN_BADGE]);
-        }
+        bsp_lvgl_unlock();
     }
-    if (result.view_changed && s_nav.screen == PP_SCREEN_HABITS) {
-        pp_ui_set_habits_view(s_nav.view[PP_SCREEN_HABITS]);
-    }
-    bsp_lvgl_unlock();
 
     if (result.primary) {
         switch (s_nav.screen) {
         case PP_SCREEN_BADGE: badge_action(true); break;
-        case PP_SCREEN_HABITS: habits_action(true); break;
+        case PP_SCREEN_HABITS: habits_primary(); break;
         case PP_SCREEN_RECORDER: recorder_action(true); break;
         default: break;
         }
     } else if (result.secondary) {
         switch (s_nav.screen) {
         case PP_SCREEN_BADGE: badge_action(false); break;
-        case PP_SCREEN_HABITS: habits_action(false); break;
+        case PP_SCREEN_HABITS: habits_secondary(); break;
         case PP_SCREEN_RECORDER: recorder_action(false); break;
         default: break;
         }
@@ -271,7 +448,15 @@ static void handle_key(const app_msg_t *msg) {
 }
 
 static void handle_net_state(const app_msg_t *msg) {
+    const pp_net_state_t previous = s_net_state;
     s_net_state = (pp_net_state_t)msg->a;
+    if (s_net_state == PP_NET_CONNECTED && previous != PP_NET_CONNECTED) {
+        sntp_start();
+        // The setup page may have changed the habit name or goal.
+        if (pp_store_netcfg_load(&s_netcfg) == ESP_OK) {
+            (void)habit_prepare();
+        }
+    }
     if (bsp_lvgl_lock(250)) {
         pp_ui_set_recorder_net(s_net_state, pp_net_ip(), s_netcfg.gateway);
         const bool show = s_net_state == PP_NET_SETUP_AP;
@@ -279,6 +464,7 @@ static void handle_net_state(const app_msg_t *msg) {
             s_setup_overlay_visible = show;
             pp_ui_set_setup_overlay(show, pp_net_setup_ssid());
         }
+        if (s_net_state != PP_NET_SETUP_AP) ui_refresh_habits();
         bsp_lvgl_unlock();
     }
 }
@@ -309,7 +495,10 @@ static void handle_tick(void) {
         pp_gateway_close();
         pp_audio_set_accept(false, true);
     }
-    // The timer label and battery refresh are cheap enough to run every tick.
+    if (clock_tick() && bsp_lvgl_lock(100)) {
+        ui_refresh_habits();
+        bsp_lvgl_unlock();
+    }
     static unsigned battery_countdown = BATTERY_PERIOD_S;
     if (s_nav.screen == PP_SCREEN_RECORDER) {
         unsigned seconds = 0;
@@ -340,12 +529,6 @@ static void app_task(void *arg) {
         case MSG_KEY: handle_key(&msg); break;
         case MSG_NET_STATE: handle_net_state(&msg); break;
         case MSG_GATEWAY: handle_gateway(&msg); break;
-        case MSG_HEATMAP_RESULT:
-            if (bsp_lvgl_lock(250)) {
-                pp_ui_set_habits_status(msg.a == 0 ? "Updated" : "Sync failed - check the proxy");
-                bsp_lvgl_unlock();
-            }
-            break;
         case MSG_TICK: handle_tick(); break;
         default: break;
         }
@@ -371,8 +554,10 @@ void app_main(void) {
         ESP_LOGW(TAG, "NVS unavailable (%s); settings will not persist", esp_err_to_name(err));
     }
     pp_store_profile_load(&s_profile);
-    pp_store_heatmap_load(&s_heatmap);
     pp_store_netcfg_load(&s_netcfg);
+    clock_boot();
+    (void)habit_prepare();
+    habit_log_state("loaded");
 
     s_queue = xQueueCreate(APP_QUEUE_DEPTH, sizeof(app_msg_t));
     if (!s_queue || xTaskCreate(app_task, "pp_app", APP_TASK_STACK, NULL, APP_TASK_PRIORITY,
@@ -388,14 +573,11 @@ void app_main(void) {
 
     pp_session_init(&s_session);
     pp_nav_init(&s_nav);
-    s_nav.view[PP_SCREEN_BADGE] = PP_VIEW_0;
-    s_nav.view[PP_SCREEN_HABITS] = PP_VIEW_0;
 
     if (bsp_lvgl_lock(1500)) {
         pp_ui_create();
         pp_ui_set_badge_profile(&s_profile);
-        pp_ui_set_habits_data(&s_heatmap);
-        pp_ui_set_habits_status(pp_heatmap_empty(&s_heatmap) ? "OK  sync from GitHub" : "cached");
+        ui_refresh_habits();
         pp_ui_update_battery(bsp_battery_soc());
         pp_ui_set_recorder_net(PP_NET_DOWN, "0.0.0.0", s_netcfg.gateway);
         bsp_lvgl_unlock();
@@ -404,7 +586,7 @@ void app_main(void) {
         return;
     }
 
-    // Slow peripherals (battery profile check, codec) come after the first
+    // Slow peripherals (codec, battery profile check) come after the first
     // frame so the screen is not blank while they settle.
     err = bsp_audio_init();
     if (err == ESP_OK) err = bsp_audio_set_format(PP_PCM_SAMPLE_RATE, 16, 1);
@@ -418,6 +600,10 @@ void app_main(void) {
     if (bsp_battery_init() != ESP_OK) {
         ESP_LOGW(TAG, "Battery gauge unavailable; the indicator stays hidden");
     }
+
+#if PP_SELFTEST
+    habit_selftest();
+#endif
 
     // Events are accepted before the radio starts so the first network state
     // change (usually the setup access point) reaches the UI.
@@ -433,8 +619,8 @@ void app_main(void) {
         esp_timer_start_periodic(s_tick_timer, SESSION_TICK_MS * 1000);
     }
 
-    ESP_LOGI(TAG, "Ready: profile=%s heatmap=%s network=%s", s_profile.handle,
-             pp_heatmap_empty(&s_heatmap) ? "empty" : "cached",
+    ESP_LOGI(TAG, "Ready: profile=%s habit=%s network=%s", s_profile.handle,
+             pp_habit_valid(&s_habit) ? s_habit.name : "none",
              pp_netcfg_valid(&s_netcfg) ? "configured" : "setup required");
     ESP_LOGI(TAG, "heap free=%u largest=%u", (unsigned)esp_get_free_heap_size(),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));

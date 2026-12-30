@@ -100,9 +100,10 @@ run_static_checks() {
         "${test_dir}/test_key_guard"
     fi
     # Lin Passport (feature/personal-passport) pure-logic tests: navigation,
-    # recorder session state machine, NVS record sealing, heatmap parsing and
-    # layout, PCM ring buffer, setup-form validation and the vendored QR
-    # encoder. They run whenever main/pp_nav.c exists.
+    # recorder session state machine, NVS record sealing, habit check-in
+    # record and heatmap layout, date clock, PCM ring buffer, setup-form
+    # validation and the vendored QR encoder. They run whenever main/pp_nav.c
+    # exists.
     if [[ -f main/pp_nav.c ]]; then
         pp_cc() { "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain "$@"; }
         pp_cc tests/test_pp_nav.c main/pp_nav.c -o "${test_dir}/test_pp_nav"
@@ -111,8 +112,10 @@ run_static_checks() {
         "${test_dir}/test_pp_session"
         pp_cc tests/test_pp_blob.c main/pp_blob.c -o "${test_dir}/test_pp_blob"
         "${test_dir}/test_pp_blob"
-        pp_cc tests/test_pp_heatmap.c main/pp_heatmap.c -o "${test_dir}/test_pp_heatmap"
-        "${test_dir}/test_pp_heatmap"
+        pp_cc tests/test_pp_habit.c main/pp_habit.c -o "${test_dir}/test_pp_habit"
+        "${test_dir}/test_pp_habit"
+        pp_cc tests/test_pp_clock.c main/pp_clock.c -o "${test_dir}/test_pp_clock"
+        "${test_dir}/test_pp_clock"
         pp_cc tests/test_pp_pcm.c main/pp_pcm.c -o "${test_dir}/test_pp_pcm"
         "${test_dir}/test_pp_pcm"
         pp_cc tests/test_pp_config.c main/pp_netcfg.c main/pp_profile.c \

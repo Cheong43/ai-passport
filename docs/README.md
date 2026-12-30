@@ -212,7 +212,7 @@ provide reference material. Choose the entry that matches your task.
 | [Hardware](/docs/hardware-design/README.md) | Board facts, interface boundaries, acceptance checklists, and troubleshooting |
 | [Chinese fonts](/docs/development/engineering/lvgl-chinese-fonts.md) | Glyph coverage, widget font selection, and blank-text troubleshooting |
 | [Wi-Fi provisioning](/docs/development/engineering/wifi-provisioning.md) | Bluetooth provisioning reference and companion mini program |
-| [Lin Passport application](/docs/applications/lin-passport.md) | Badge, GitHub contribution heatmap and AI recorder pages built on this branch |
+| [Lin Passport application](/docs/applications/lin-passport.md) | Badge, local habit check-in heatmap and AI recorder pages built on this branch |
 | [Community projects and experience](/docs/reference/README.md) | Playbooks and reusable knowledge under `docs/reference/<username>/` |
 | [Contributing](/docs/contribution/README.md) | Documentation, commits, and pull-request conventions |
 | [Brand assets](/docs/brand/README.md) | Product visual references and [brand language](/docs/brand/brand-and-product.md) |

@@ -3,15 +3,25 @@
 
 #include "pp_blob.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 
 static const char *TAG = "pp_store";
 
+// The setup page saves from the HTTP task while the application task may load;
+// one shared staging buffer guarded by a mutex keeps both out of each other's
+// way without 2 KiB of stack in either.
+static SemaphoreHandle_t s_lock;
+static uint8_t s_blob[PP_BLOB_HEADER_BYTES + PP_BLOB_MAX_PAYLOAD + PP_BLOB_CRC_BYTES];
+
 #define PP_STORE_NAMESPACE "pp_app"
 #define PP_STORE_PROFILE_MAGIC 0x50505231u   // "PPR1"
-#define PP_STORE_HEATMAP_MAGIC 0x50504831u   // "PPH1"
-#define PP_STORE_NETCFG_MAGIC 0x50504e31u    // "PPN1"
+#define PP_STORE_HABIT_MAGIC 0x50504832u     // "PPH2" (habit record, replaces the heatmap)
+#define PP_STORE_CLOCK_MAGIC 0x50504331u    // "PPC1"
+#define PP_STORE_NETCFG_MAGIC 0x50504e32u    // "PPN2" (habit fields replace the proxy URL)
 #define PP_STORE_VERSION 1u
 
 esp_err_t pp_store_open(void) {
@@ -27,31 +37,42 @@ esp_err_t pp_store_open(void) {
     return err;
 }
 
+static bool take_lock(void) {
+    if (!s_lock) s_lock = xSemaphoreCreateMutex();
+    return s_lock && xSemaphoreTake(s_lock, pdMS_TO_TICKS(2000)) == pdTRUE;
+}
+
 static esp_err_t load(const char *key, uint32_t magic, void *payload, size_t size) {
+    if (!take_lock()) return ESP_ERR_TIMEOUT;
     nvs_handle_t handle;
     esp_err_t err = nvs_open(PP_STORE_NAMESPACE, NVS_READONLY, &handle);
-    if (err != ESP_OK) return err;
-    uint8_t blob[PP_BLOB_HEADER_BYTES + PP_BLOB_MAX_PAYLOAD + PP_BLOB_CRC_BYTES];
-    size_t length = sizeof(blob);
-    err = nvs_get_blob(handle, key, blob, &length);
-    nvs_close(handle);
-    if (err != ESP_OK) return err;
-    if (!pp_blob_open(blob, length, magic, PP_STORE_VERSION, payload, size)) {
-        return ESP_ERR_INVALID_CRC;
+    if (err == ESP_OK) {
+        size_t length = sizeof(s_blob);
+        err = nvs_get_blob(handle, key, s_blob, &length);
+        nvs_close(handle);
+        if (err == ESP_OK &&
+            !pp_blob_open(s_blob, length, magic, PP_STORE_VERSION, payload, size)) {
+            err = ESP_ERR_INVALID_CRC;
+        }
     }
-    return ESP_OK;
+    xSemaphoreGive(s_lock);
+    return err;
 }
 
 static esp_err_t save(const char *key, uint32_t magic, const void *payload, size_t size) {
-    uint8_t blob[PP_BLOB_HEADER_BYTES + PP_BLOB_MAX_PAYLOAD + PP_BLOB_CRC_BYTES];
-    const size_t length = pp_blob_seal(magic, PP_STORE_VERSION, payload, size, blob, sizeof(blob));
-    if (length == 0) return ESP_ERR_INVALID_ARG;
-    nvs_handle_t handle;
-    esp_err_t err = nvs_open(PP_STORE_NAMESPACE, NVS_READWRITE, &handle);
-    if (err != ESP_OK) return err;
-    err = nvs_set_blob(handle, key, blob, length);
-    if (err == ESP_OK) err = nvs_commit(handle);
-    nvs_close(handle);
+    if (!take_lock()) return ESP_ERR_TIMEOUT;
+    const size_t length = pp_blob_seal(magic, PP_STORE_VERSION, payload, size, s_blob, sizeof(s_blob));
+    esp_err_t err = length == 0 ? ESP_ERR_INVALID_ARG : ESP_OK;
+    if (err == ESP_OK) {
+        nvs_handle_t handle;
+        err = nvs_open(PP_STORE_NAMESPACE, NVS_READWRITE, &handle);
+        if (err == ESP_OK) {
+            err = nvs_set_blob(handle, key, s_blob, length);
+            if (err == ESP_OK) err = nvs_commit(handle);
+            nvs_close(handle);
+        }
+    }
+    xSemaphoreGive(s_lock);
     return err;
 }
 
@@ -67,19 +88,32 @@ esp_err_t pp_store_profile_save(const pp_profile_t *profile) {
     return save("profile", PP_STORE_PROFILE_MAGIC, profile, sizeof(*profile));
 }
 
-esp_err_t pp_store_heatmap_load(pp_heatmap_t *heatmap) {
-    memset(heatmap, 0, sizeof(*heatmap));
-    load("heatmap", PP_STORE_HEATMAP_MAGIC, heatmap, sizeof(*heatmap));
-    // Guard against a record written by a different layout.
-    if (heatmap->count > PP_HEATMAP_MAX_DAYS || heatmap->count % 7u != 0) {
-        memset(heatmap, 0, sizeof(*heatmap));
+esp_err_t pp_store_habit_load(pp_habit_t *habit) {
+    memset(habit, 0, sizeof(*habit));
+    load("habit", PP_STORE_HABIT_MAGIC, habit, sizeof(*habit));
+    // A record from another layout or a torn write is discarded.
+    if (!pp_habit_valid(habit)) memset(habit, 0, sizeof(*habit));
+    return ESP_OK;
+}
+
+esp_err_t pp_store_habit_save(const pp_habit_t *habit) {
+    if (!pp_habit_valid(habit)) return ESP_ERR_INVALID_ARG;
+    return save("habit", PP_STORE_HABIT_MAGIC, habit, sizeof(*habit));
+}
+
+esp_err_t pp_store_clock_load(pp_clock_t *clock) {
+    memset(clock, 0, sizeof(*clock));
+    load("clock", PP_STORE_CLOCK_MAGIC, clock, sizeof(*clock));
+    if (!clock->valid || clock->anchor_day < 0 || clock->anchor_day > 3650000 ||
+        clock->last_seen_day < 0 || clock->last_seen_day > 3650000) {
+        memset(clock, 0, sizeof(*clock));
     }
     return ESP_OK;
 }
 
-esp_err_t pp_store_heatmap_save(const pp_heatmap_t *heatmap) {
-    if (!heatmap || pp_heatmap_empty(heatmap)) return ESP_ERR_INVALID_ARG;
-    return save("heatmap", PP_STORE_HEATMAP_MAGIC, heatmap, sizeof(*heatmap));
+esp_err_t pp_store_clock_save(const pp_clock_t *clock) {
+    if (!clock || !clock->valid) return ESP_ERR_INVALID_ARG;
+    return save("clock", PP_STORE_CLOCK_MAGIC, clock, sizeof(*clock));
 }
 
 esp_err_t pp_store_netcfg_load(pp_netcfg_t *config) {

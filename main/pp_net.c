@@ -56,13 +56,14 @@ static const char *setup_page(void) {
            "input{width:100%;box-sizing:border-box;padding:6px;margin:4px 0 12px}"
            "button{padding:10px 18px;font-size:16px}</style></head><body>"
            "<h2>Lin Passport</h2>"
-           "<p>Connect this badge to your Wi-Fi, the AI recorder gateway and the "
-           "GitHub heatmap proxy.</p>"
+           "<p>Connect this badge to your Wi-Fi and the AI recorder gateway, and "
+           "name the habit you want to track.</p>"
            "<form method=\"post\"action=\"/setup\">"
            "Wi-Fi name (2.4 GHz)<input name=\"ssid\"maxlength=\"32\"required>"
            "Wi-Fi password (empty for open networks)<input name=\"password\"type=\"password\"maxlength=\"63\">"
            "Recorder gateway URL<input name=\"gateway\"placeholder=\"ws://192.168.1.20:8788/passport?token=...\"maxlength=\"200\"required>"
-           "Heatmap proxy URL<input name=\"heatmap\"placeholder=\"http://192.168.1.20:8790/heatmap.json\"maxlength=\"160\"required>"
+           "Habit name<input name=\"habit\"placeholder=\"Daily check-in\"maxlength=\"23\">"
+           "Weekly goal (days, 1-7)<input name=\"target\"type=\"number\"min=\"1\"max=\"7\"placeholder=\"7\">"
            "<button type=\"submit\">Save and connect</button></form></body></html>";
 }
 
@@ -99,8 +100,8 @@ static esp_err_t handle_setup(httpd_req_t *req) {
         return serve_text(req, "400 Bad Request",
                           "<p>Check the entries: the Wi-Fi name is required, a password is 8 to 63 "
                           "characters, the gateway URL starts with ws:// and ends with "
-                          "/passport?token=..., and the heatmap URL is http://.../heatmap.json.</p>"
-                          "<p><a href=\"/\">Back</a></p>");
+                          "/passport?token=..., the habit name is at most 23 characters and the "
+                          "weekly goal is 1 to 7.</p><p><a href=\"/\">Back</a></p>");
     }
 
     // Keep the setup AP up while the station tries the new credentials; only a
@@ -215,6 +216,8 @@ static void stop_setup_ap(void) {
         s_ap_netif = NULL;
     }
     s_ap_active = false;
+    // The access point state masked the station's; report it again.
+    if (s_sta_configured) set_state(s_ip[0] != '0' ? PP_NET_CONNECTED : PP_NET_CONNECTING);
 }
 
 static void connect_with_stored(void) {
@@ -367,6 +370,21 @@ const char *pp_net_ip(void) {
 
 const char *pp_net_setup_ssid(void) {
     return s_ap_ssid;
+}
+
+esp_err_t pp_net_open_setup(void) {
+    if (!s_stack_ready) return ESP_ERR_INVALID_STATE;
+    if (!s_ap_active) start_setup_ap();
+    return s_ap_active ? ESP_OK : ESP_FAIL;
+}
+
+void pp_net_close_setup(void) {
+    if (!s_stack_ready || !s_ap_active) return;
+    stop_setup_ap();
+}
+
+bool pp_net_setup_open(void) {
+    return s_ap_active;
 }
 
 void pp_net_setup_accepted(const pp_netcfg_t *config) {
